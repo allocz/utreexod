@@ -44,6 +44,7 @@ import (
 	"github.com/utreexo/utreexod/netsync"
 	"github.com/utreexo/utreexod/peer"
 	"github.com/utreexo/utreexod/txscript"
+	"github.com/utreexo/utreexod/utreexoblock"
 	"github.com/utreexo/utreexod/utreexoparams"
 	"github.com/utreexo/utreexod/wallet"
 )
@@ -3562,6 +3563,28 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// stopatheight is a testing aid: once the main chain connects the
+	// configured height, request a graceful shutdown through the same
+	// path as an interrupt signal. The notification fires with the chain
+	// lock released, so blocking on the channel here is safe.
+	if stopHeight := int32(cfg.StopAtHeight); stopHeight > 0 {
+		requestShutdown := sync.OnceFunc(func() {
+			srvrLog.Infof("Reached stopatheight %d; "+
+				"requesting shutdown", stopHeight)
+			shutdownRequestChannel <- struct{}{}
+		})
+		s.chain.Subscribe(func(n *blockchain.Notification) {
+			if n.Type != blockchain.NTBlockConnected {
+				return
+			}
+			block, ok := n.Data.(*utreexoblock.Block)
+			if !ok || block.Height() < stopHeight {
+				return
+			}
+			requestShutdown()
+		})
 	}
 
 	// Search for a FeeEstimator state in the database. If none can be found

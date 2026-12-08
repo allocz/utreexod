@@ -163,6 +163,7 @@ type config struct {
 	DisableDNSSeed bool     `long:"nodnsseed" description:"Disable DNS seeding for peers"`
 	ExternalIPs    []string `long:"externalip" description:"Add an ip to the list of local addresses we claim to listen on to peers"`
 	SigNetSeedNode []string `long:"signetseednode" description:"Specify a seed node for the signet network instead of using the global default signet network seed nodes"`
+	StopAtHeight   int      `long:"stopatheight" hidden:"true" description:"Stop runningafter the block at the given height in the main chain is processed. Blocks after the target height may be processed during shutdown. For testing only (default: 0, disabled)"`
 	Upnp           bool     `long:"upnp" description:"Use UPnP to map our listening port outside of NAT"`
 
 	// Banning options.
