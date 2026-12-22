@@ -36,6 +36,7 @@ type Config struct {
 
 	DisableCheckpoints bool
 	MaxPeers           int
+	TargetOutbound     int
 
 	FeeEstimator *mempool.FeeEstimator
 }

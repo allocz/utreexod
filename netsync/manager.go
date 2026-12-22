@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,7 +54,8 @@ const (
 
 	// maxStallDuration is the time after which we will disconnect our
 	// current sync peer if we haven't made progress.
-	maxStallDuration = 3 * time.Minute
+	maxStallDuration      = 3 * time.Minute
+	maxBlockStallDuration = 30 * time.Second
 
 	// stallSampleInterval the interval at which we will check to see if our
 	// sync has stalled.
@@ -189,6 +191,18 @@ type peerSyncState struct {
 	requestedUtreexoSummaries map[chainhash.Hash]struct{}
 	requestedUtreexoProofs    map[chainhash.Hash]struct{}
 	requestedUtreexoTTLs      map[bip183.MsgGetUtreexoTTLs]struct{}
+
+	// We use these fields to calculate the transfer speed for each peer, as
+	// this is useful to fetch more blocks from faster peers, and less
+	// blocks from the slower ones.
+	//
+	// We also use these fields to know if the peer was stalled while we
+	// wait for blocks.
+	blockBatchStart              time.Time
+	blockBatchEnd                time.Time
+	blockBatchBytes              int
+	lastCompletedBlockBatchBytes int
+	lastBlockBatchDuration       time.Duration
 }
 
 // limitAdd is a helper function for maps that require a maximum limit by
@@ -226,6 +240,7 @@ type SyncManager struct {
 	msgChan        chan interface{}
 	wg             sync.WaitGroup
 	quit           chan struct{}
+	targetOutbound int
 
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
@@ -240,6 +255,7 @@ type SyncManager struct {
 
 	// The following fields are used for headers-first mode.
 	headersFirstMode    bool
+	updatedHeaders      bool
 	committedTTLAcc     *utreexo.Stump
 	queuedTTLs          map[int32]bip183.UtreexoTTL
 	queuedBlocks        map[chainhash.Hash]*blockMsg
@@ -247,6 +263,9 @@ type SyncManager struct {
 
 	// An optional fee estimator.
 	feeEstimator *mempool.FeeEstimator
+
+	blockStoredChan    chan struct{}
+	blockProcessorDone chan struct{}
 }
 
 // findNextHeaderCheckpoint returns the next checkpoint after the passed height.
@@ -360,6 +379,7 @@ func (sm *SyncManager) startSync() {
 
 	// This means that there's extra headers that we need to download.
 	if len(higherHeaderPeers) > 0 {
+		sm.updatedHeaders = false
 		var bestPeer *peerpkg.Peer
 		switch {
 		case len(higherHeaderPeers) > 0:
@@ -387,6 +407,8 @@ func (sm *SyncManager) startSync() {
 
 		return
 	}
+
+	sm.updatedHeaders = true
 
 	// Pick randomly from the set of peers greater than our block height,
 	// falling back to a random peer of the same height if none are greater.
@@ -424,7 +446,7 @@ func (sm *SyncManager) startSync() {
 		// event the progress time hasn't been updated recently.
 		sm.lastProgressTime = time.Now()
 
-		sm.fetchHeaderBlocks(nil)
+		sm.fetchHeaderBlocksParallel()
 	} else {
 		log.Warnf("No sync peer candidates available")
 	}
@@ -552,6 +574,62 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
+	for peer, state := range sm.peerStates {
+		if !peer.Connected() {
+			continue
+		}
+
+		if len(state.requestedBlocks) == 0 {
+			continue
+		}
+
+		if state.blockBatchStart.IsZero() {
+			continue
+		}
+
+		if time.Since(state.blockBatchStart) <
+			maxBlockStallDuration {
+
+			continue
+		}
+
+		if !state.blockBatchEnd.IsZero() &&
+			time.Since(state.blockBatchEnd) <
+				maxBlockStallDuration {
+
+			continue
+		}
+
+		log.Warnf("Disconnecting stalled peer %s", peer.Addr())
+
+		peer.Disconnect()
+
+		if peer == sm.syncPeer {
+			sm.syncPeer = nil
+		}
+	}
+
+	if sm.syncPeer == nil && sm.updatedHeaders {
+		for peer, state := range sm.peerStates {
+			if !peer.Connected() {
+				continue
+			}
+
+			if state.blockBatchStart.IsZero() {
+				continue
+			}
+
+			sm.syncPeer = peer
+			break
+		}
+	}
+
+	if sm.syncPeer == nil {
+		sm.startSync()
+
+		return
+	}
+
 	// If the stall timeout has not elapsed, exit early.
 	if time.Since(sm.lastProgressTime) <= maxStallDuration {
 		return
@@ -564,7 +642,6 @@ func (sm *SyncManager) handleStallSample() {
 	}
 
 	sm.clearRequestedState(state)
-
 	disconnectSyncPeer := sm.shouldDCStalledSyncPeer()
 	sm.updateSyncPeer(disconnectSyncPeer)
 }
@@ -614,6 +691,10 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 		// peer before signaling to the sync manager.
 		sm.updateSyncPeer(false)
 	}
+
+	if sm.updatedHeaders {
+		sm.fetchHeaderBlocksParallel()
+	}
 }
 
 // clearRequestedState wipes all expected transactions and blocks from the sync
@@ -626,15 +707,8 @@ func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
 		delete(sm.requestedTxns, txHash)
 	}
 
-	// The global map of requestedBlocks is not used during headersFirstMode.
-	if !sm.headersFirstMode {
-		// Remove requested blocks from the global map so that they will
-		// be fetched from elsewhere next time we get an inv.
-		// TODO: we could possibly here check which peers have these
-		// blocks and request them now to speed things up a little.
-		for blockHash := range state.requestedBlocks {
-			delete(sm.requestedBlocks, blockHash)
-		}
+	for hash := range state.requestedBlocks {
+		delete(sm.requestedBlocks, hash)
 	}
 }
 
@@ -780,6 +854,105 @@ func (sm *SyncManager) checkHeadersList(block *utreexoblock.Block) (
 	return isCheckpointBlock, behaviorFlags
 }
 
+// blockProcessor should be executed as a goroutine, as new blocks are
+// downloaded, it processes the blocks that are ready to be processed, allowing
+// out of order block download.
+func (sm *SyncManager) blockProcessor() {
+out:
+	for {
+		select {
+		case <-sm.blockStoredChan:
+			block, err := sm.chain.HandleBlockStored(sm.quit)
+			if err != nil {
+				log.Errorf("Error processing block: %v", err)
+				continue
+			}
+
+			if block != nil {
+				sm.progressLogger.LogBlockHeight(block.Block,
+					sm.chain)
+			}
+
+		case <-sm.quit:
+			break out
+		}
+	}
+
+	close(sm.blockProcessorDone)
+	sm.wg.Done()
+}
+
+// handleBlockMsg2 receives requested block from a peer and stores it into the
+// database, requesting the next blocks if needed.
+func (sm *SyncManager) handleBlockMsg2(bmsg *blockMsg) {
+	// check if block was requested from peer
+	peer := bmsg.peer
+	peerState, ok := sm.peerStates[peer]
+	if !ok {
+		log.Warnf("Received block message from unknown peer %s", peer)
+		return
+	}
+
+	// delete block from peer requested blocks map
+	blockHash := bmsg.block.Hash()
+	_, ok = peerState.requestedBlocks[*blockHash]
+	if !ok {
+		// The regression test intentionally sends some blocks twice
+		// to test duplicate block insertion fails. Don't disconnect
+		// the peer or ignore the block when we're in regression test
+		// mode in this case so the chain code is actually fed the
+		// duplicate blocks.
+		if sm.chainParams != &chaincfg.RegressionNetParams {
+			log.Warnf("Got unrequested block %v from %s -- "+
+				"disconnecting", blockHash, peer.Addr())
+			peer.Disconnect()
+			return
+		}
+	}
+	delete(peerState.requestedBlocks, *blockHash)
+	if ok {
+		sm.lastProgressTime = time.Now()
+
+		peerState.blockBatchEnd = time.Now()
+		peerState.blockBatchBytes += bmsg.block.MsgBlock().
+			SerializeSize()
+	}
+	if ok && len(peerState.requestedBlocks) == 0 {
+		peerState.lastCompletedBlockBatchBytes = peerState.
+			blockBatchBytes
+		peerState.lastBlockBatchDuration = peerState.blockBatchEnd.Sub(
+			peerState.blockBatchStart,
+		)
+	}
+
+	if _, ok := sm.requestedBlocks[*blockHash]; ok {
+		delete(sm.requestedBlocks, *blockHash)
+
+		// store the block
+		err := sm.chain.StoreBlock(bmsg.block, sm.blockStoredChan)
+		if err != nil {
+			log.Errorf("error storing block: %s", err)
+		}
+
+		log.Debugf("Downloaded block %s:%d from peer %s",
+			bmsg.block.Hash(), bmsg.block.Height(), peer)
+	}
+
+	_, lastHeight := sm.chain.BestHeader()
+	if peerState != nil && bmsg.block.Height() < lastHeight &&
+		len(peerState.requestedBlocks) == 0 {
+
+		sm.fetchHeaderBlocksParallel()
+		return
+	}
+	if bmsg.block.Height() >= lastHeight {
+		log.Infof("Finished the initial block download and caught up "+
+			"to block %v(%v) -- now listening to blocks.",
+			bmsg.block.Hash(), bmsg.block.Height())
+		sm.headersFirstMode = false
+	}
+}
+
 // handleBlockMsg handles block messages from all peers.
 func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	peer := bmsg.peer
@@ -854,6 +1027,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
 	_, isOrphan, err := sm.chain.ProcessBlock(bmsg.block, behaviorFlags)
+
 	// Keep the TTLs for a retry until the block is in the main chain.
 	// ProcessBlock can return an index flush error after connecting it.
 	if ttls := bmsg.block.UtreexoTTLs(); ttls != nil &&
@@ -1056,6 +1230,255 @@ func (sm *SyncManager) fetchUtreexoTTLs(peer *peerpkg.Peer) {
 			gtmsg.StartHeight+(1<<gtmsg.MaxReceiveExponent),
 			reqPeer.String())
 		reqPeer.QueueMessage(&gtmsg, nil)
+	}
+}
+
+// isIBDCandidate checks if the peer is good to perform IBD. It also disconnects
+// peers which are not good for IBD.
+func (sm *SyncManager) isIBDCandidate(peer *peerpkg.Peer) bool {
+	_, bestHeight := sm.chain.BestHeader()
+	bestState := sm.chain.BestSnapshot()
+	pState := sm.peerStates[peer]
+
+	if peer.Inbound() ||
+		!peer.Connected() ||
+		pState == nil ||
+		len(pState.requestedBlocks) != 0 {
+
+		return false
+	}
+
+	fullNode := peer.Services().HasFlag(wire.SFNodeNetwork)
+
+	if !peer.IsWitnessEnabled() ||
+		peer.LastBlock() < bestHeight-10 ||
+		peer.LastBlock() < bestState.Height ||
+		!fullNode {
+
+		log.Infof("Disconnecting peer %s for not being sync candidate",
+			peer)
+		peer.Disconnect()
+		return false
+	}
+
+	return true
+}
+
+// fetchBlocks requests the blocks we don't have yet from a single peer,
+// startHeightHint can be zero or the height we want to start fetching blocks,
+// the peer is the peer we want to fetch blocks from and speedRatio is used to
+// weight the maximum amount of blocks that we will fetch from this peer, a
+// speedRatio of 0.50 will fetch at most half of the maximum amount of blocks
+// that can be requested. The return value is the height of the next block to be
+// fetched, that can be passed again to this function when fetching blocks in a
+// loop. If the returned value is -1, it means that there are too many blocks
+// that being fetched but not processed yet, so if fetching in a loop, it would
+// be a signal to stop fetching, as it would only spend time looping without
+// requesting new blocks from the peer.
+func (sm *SyncManager) fetchBlocks(startHeightHint int32,
+	peer *peerpkg.Peer, speedRatio float64) int32 {
+
+	forkHeight := startHeightHint
+	if forkHeight == 0 {
+		forkHeight = sm.chain.BestChainHeaderForkHeight() + 1
+	}
+	chainTip := sm.chain.BestSnapshot().Height
+	peerBestHeight := peer.LastBlock()
+	ps := sm.peerStates[peer]
+
+	maxBlocksRequest := 1000
+	maxBlocksRequest = max(1, int(float64(maxBlocksRequest)*speedRatio))
+	gdmsg := wire.NewMsgGetDataSizeHint(uint(maxBlocksRequest))
+	requestedBlocks := 0
+	var height int32
+	for height = forkHeight; height <= peerBestHeight; height++ {
+		if requestedBlocks >= maxBlocksRequest {
+			break
+		}
+
+		// Limit height of unprocessed blocks to tip + offset, reducing
+		// temporary storage usage in pruned nodes.
+		if height > chainTip+10000 {
+			height = -1
+			break
+		}
+
+		hash, err := sm.chain.HeaderHashByHeight(height)
+		if err != nil {
+			log.Errorf("error getting block hash: %s", err)
+			return height
+		}
+
+		if _, ok := sm.requestedBlocks[*hash]; ok {
+			continue
+		}
+
+		invv := wire.NewInvVect(wire.InvTypeWitnessBlock, hash)
+		ok, err := sm.haveInventory(invv)
+		if err != nil {
+			log.Errorf("error checking inventory: %s", err)
+			return height
+		}
+		if ok {
+			continue
+		}
+
+		sm.requestedBlocks[*hash] = struct{}{}
+		ps.requestedBlocks[*hash] = struct{}{}
+		gdmsg.AddInvVect(invv)
+		requestedBlocks++
+	}
+
+	if len(gdmsg.InvList) == 0 {
+		return height
+	}
+	ps.blockBatchStart = time.Now()
+	ps.blockBatchEnd = time.Time{}
+	ps.blockBatchBytes = 0
+	peer.QueueMessage(gdmsg, nil)
+	log.Debugf("fetch %d blocks from peer %s", len(gdmsg.InvList),
+		peer.Addr())
+
+	return height
+}
+
+// fetchHeaderBlocksParallel fetches blocks from multiple peers, given that we
+// already have the headers for the blocks we need.
+func (sm *SyncManager) fetchHeaderBlocksParallel() {
+	// Select the peers that are good for IBD and the first batch peers that
+	// we will send a first block request to measure the speed.
+	ibdPeers := make([]*peerpkg.Peer, 0, len(sm.peerStates))
+	firstBatchPeers := make([]*peerpkg.Peer, 0, len(sm.peerStates))
+	for peer := range sm.peerStates {
+		if !sm.isIBDCandidate(peer) {
+			continue
+		}
+
+		if sm.peerStates[peer].lastCompletedBlockBatchBytes == 0 {
+			firstBatchPeers = append(firstBatchPeers, peer)
+
+			continue
+		}
+
+		ibdPeers = append(ibdPeers, peer)
+	}
+
+	// Send the blocks request to the first batch peers, measuring the speed
+	// and disconnecting peers that would cause stalls without blocking the
+	// IBD.
+	var firstBatchGdmsg *wire.MsgGetData
+	startHeight := int32(1)
+	endHeight := int32(1001)
+	for len(firstBatchPeers) != 0 && startHeight < endHeight {
+		hash, err := sm.chain.HeaderHashByHeight(startHeight)
+		if err != nil {
+			log.Errorf("error getting block hash: %s", err)
+			return
+		}
+
+		if firstBatchGdmsg == nil {
+			firstBatchGdmsg = wire.NewMsgGetDataSizeHint(
+				uint(endHeight) - uint(startHeight),
+			)
+		}
+
+		invv := wire.NewInvVect(wire.InvTypeWitnessBlock, hash)
+		firstBatchGdmsg.AddInvVect(invv)
+
+		startHeight++
+	}
+	for _, peer := range firstBatchPeers {
+		ps := sm.peerStates[peer]
+
+		for _, inv := range firstBatchGdmsg.InvList {
+			ps.requestedBlocks[inv.Hash] = struct{}{}
+		}
+
+		ps.blockBatchStart = time.Now()
+		peer.QueueMessage(firstBatchGdmsg, nil)
+	}
+	firstBatchGdmsg = nil
+
+	// Nothing to do if we don't have IBD peers now.
+	if len(ibdPeers) == 0 {
+		return
+	}
+
+	// Find the fastest peer and its speed.
+	bestPeerSpeed := 0.0
+	var fastestPeer *peerpkg.Peer
+	for peer, ps := range sm.peerStates {
+		if ps.lastCompletedBlockBatchBytes == 0 {
+			continue
+		}
+
+		speed := float64(ps.lastCompletedBlockBatchBytes) /
+			ps.lastBlockBatchDuration.Seconds()
+
+		if speed > bestPeerSpeed {
+			bestPeerSpeed = speed
+			fastestPeer = peer
+		}
+	}
+
+	// Calculate the IBD peer speeds and sort them by speed in descending
+	// order, because we want to fetch blocks from faster peers first.
+	type peerSpeed struct {
+		peer       *peerpkg.Peer
+		speedRatio float64
+	}
+	peerSpeeds := make([]peerSpeed, len(ibdPeers))
+	for i := range peerSpeeds {
+		pspeed := &peerSpeeds[i]
+		pstate := sm.peerStates[ibdPeers[i]]
+
+		pspeed.peer = ibdPeers[i]
+
+		if pstate.lastCompletedBlockBatchBytes == 0 ||
+			bestPeerSpeed == 0.0 {
+
+			pspeed.speedRatio = 0
+			continue
+		}
+
+		lb := float64(pstate.lastCompletedBlockBatchBytes)
+		ld := pstate.lastBlockBatchDuration.Seconds()
+		speed := lb / ld
+		pspeed.speedRatio = speed / bestPeerSpeed
+	}
+	slices.SortFunc(peerSpeeds, func(a, b peerSpeed) int {
+		if a.speedRatio > b.speedRatio {
+			return -1
+		}
+		if a.speedRatio < b.speedRatio {
+			return 1
+		}
+
+		return 0
+	})
+
+	// Fetch the blocks from the peers with the speed ratio being at least
+	// a minimum speed ratio of the fastest peer, while also disconnecting
+	// from slow peers.
+	height := int32(0)
+	minSpeedRatio := 0.01
+	for _, peerSpeed := range peerSpeeds {
+		if peerSpeed.speedRatio < minSpeedRatio {
+			if peerSpeed.peer == sm.syncPeer {
+				sm.syncPeer = fastestPeer
+			}
+			peerSpeed.peer.Disconnect()
+			log.Debugf("Disconnecting peer %s with speedratio of "+
+				"%f", peerSpeed.peer, peerSpeed.speedRatio)
+
+			continue
+		}
+		height = sm.fetchBlocks(
+			height, peerSpeed.peer, peerSpeed.speedRatio,
+		)
+		if height == -1 {
+			break
+		}
 	}
 }
 
@@ -1299,12 +1722,14 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 	}
 
 	if shouldFetchBlocks {
-		sm.fetchHeaderBlocks(hmsg.peer)
+		sm.updatedHeaders = true
+		sm.fetchHeaderBlocksParallel()
 		return
 	}
 
 	// If we don't have the headers chain caught up to our peer, ask for more headers.
 	if shouldFetchHeaders {
+		sm.updatedHeaders = false
 		locator := blockchain.BlockLocator([]*chainhash.Hash{&bestHash})
 		stopHash := zeroHash
 		if sm.headersBuildMode {
@@ -1838,6 +2263,54 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	}
 }
 
+// disconnectSlowestPeer disconnects the slowest peer, allowing connections to
+// potentially faster peers.
+func (sm *SyncManager) disconnectSlowestPeer() {
+	type peerSpeed struct {
+		peer  *peerpkg.Peer
+		speed float64
+	}
+	peerSpeeds := make([]peerSpeed, 0, len(sm.peerStates))
+	for peer, state := range sm.peerStates {
+		if !peer.Connected() {
+			continue
+		}
+
+		if state.lastCompletedBlockBatchBytes == 0 {
+			continue
+		}
+
+		peerSpeeds = append(peerSpeeds, peerSpeed{
+			peer,
+			float64(state.lastCompletedBlockBatchBytes) / float64(
+				state.lastBlockBatchDuration.Seconds(),
+			),
+		})
+	}
+
+	slices.SortFunc(peerSpeeds, func(a, b peerSpeed) int {
+		if a.speed > b.speed {
+			return -1
+		}
+		if a.speed < b.speed {
+			return 1
+		}
+
+		return 0
+	})
+
+	if len(peerSpeeds) < sm.targetOutbound {
+		return
+	}
+
+	peer := peerSpeeds[len(peerSpeeds)-1].peer
+	log.Infof("Disconnecting slowest peer %s", peer)
+	if sm.syncPeer == peer {
+		sm.syncPeer = peerSpeeds[0].peer
+	}
+	peer.Disconnect()
+}
+
 // blockHandler is the main handler for the sync manager.  It must be run as a
 // goroutine.  It processes block and inv messages in a separate goroutine
 // from the peer handlers so the block (MsgBlock) messages are handled by a
@@ -1847,6 +2320,9 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 func (sm *SyncManager) blockHandler() {
 	stallTicker := time.NewTicker(stallSampleInterval)
 	defer stallTicker.Stop()
+
+	speedUpdateTicker := time.NewTicker(time.Second * 5)
+	defer speedUpdateTicker.Stop()
 
 out:
 	for {
@@ -1865,7 +2341,7 @@ out:
 				msg.reply <- struct{}{}
 
 			case *blockMsg:
-				sm.handleBlockMsg(msg)
+				sm.handleBlockMsg2(msg)
 				msg.reply <- struct{}{}
 
 			case *invMsg:
@@ -1923,10 +2399,15 @@ out:
 		case <-stallTicker.C:
 			sm.handleStallSample()
 
+		case <-speedUpdateTicker.C:
+			sm.disconnectSlowestPeer()
+
 		case <-sm.quit:
 			break out
 		}
 	}
+
+	<-sm.blockProcessorDone
 
 	// Only try to flush utxo cache if it exists.  A utreexo node doesn't have
 	// a utxo cache.
@@ -2158,8 +2639,9 @@ func (sm *SyncManager) Start() {
 	}
 
 	log.Trace("Starting sync manager")
-	sm.wg.Add(1)
+	sm.wg.Add(2)
 	go sm.blockHandler()
+	go sm.blockProcessor()
 }
 
 // Stop gracefully shuts down the sync manager by stopping all asynchronous
@@ -2229,7 +2711,10 @@ func New(config *Config) (*SyncManager, error) {
 		progressLogger:      newBlockProgressLogger("Processed", log),
 		msgChan:             make(chan interface{}, config.MaxPeers*3),
 		quit:                make(chan struct{}),
+		targetOutbound:      config.TargetOutbound,
 		feeEstimator:        config.FeeEstimator,
+		blockStoredChan:     make(chan struct{}, 1),
+		blockProcessorDone:  make(chan struct{}),
 	}
 
 	if sm.chain.IsUtreexoViewActive() {

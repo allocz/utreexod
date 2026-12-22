@@ -177,6 +177,153 @@ func (b *BlockChain) ProcessBlockHeader(header *wire.BlockHeader, flags Behavior
 	return b.maybeAcceptBlockHeader(header, flags)
 }
 
+// handleBlockStored should be called after a block is stored with StoreBlock,
+// stored blocks will be processed if needed. This enables decoupling block
+// download from block processing. If any block was processed and there was no
+// errors, the last processed block is returned.
+//
+// This function must be called with the chainLock held for writes.
+func (b *BlockChain) handleBlockStored(
+	quit chan struct{}) (*utreexoblock.Block, error) {
+
+	var lastProcessedBlock *utreexoblock.Block
+out:
+	for {
+		select {
+		case <-quit:
+			break out
+		default:
+		}
+
+		bestHeight := b.bestChain.tip().height
+
+		// Just return if we processed all the blocks that we have
+		// headers for.
+		if b.bestHeader.height() == bestHeight {
+			return lastProcessedBlock, nil
+		}
+
+		hash, err := b.HeaderHashByHeight(bestHeight + 1)
+		if err != nil {
+			return nil, err
+		}
+
+		node := b.index.LookupNode(hash)
+		if node == nil {
+			return lastProcessedBlock, nil
+		}
+
+		// If block data is not stored yet, stop processing.
+		if node.status&statusDataStored != statusDataStored {
+			return lastProcessedBlock, nil
+		}
+
+		var block *utreexoblock.Block
+		err = b.db.View(func(tx database.Tx) error {
+			var err error
+			block, err = dbFetchBlockByNode(tx, node, false)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		var flags BehaviorFlags
+		// If we are before or at a checkpoint height, add the fastadd
+		// behavior flag.
+		if len(b.checkpoints) > 0 {
+			latestCheckpoint := b.checkpoints[len(b.checkpoints)-1]
+			if latestCheckpoint.Height >= node.height {
+				flags |= BFFastAdd
+			}
+		}
+
+		_, _, err = b.processBlock(block, flags)
+		if err != nil {
+			return nil, err
+		}
+
+		lastProcessedBlock = block
+	}
+
+	return lastProcessedBlock, nil
+}
+
+// HandleBlockStored should be called after a block is stored with StoreBlock,
+// stored blocks will be processed if needed. This enables decoupling block
+// download from block processing. If any block was processed and there was no
+// errors, the last processed block is returned.
+//
+// This function is safe for concurrent access.
+func (b *BlockChain) HandleBlockStored(
+	quit chan struct{}) (*utreexoblock.Block, error) {
+
+	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+
+	return b.handleBlockStored(quit)
+}
+
+// StoreBlock stores a new block without processing it, HandleBlockStored should
+// be called synchronously or asynchronously at least once after calling this
+// function, as it will process the stored blocks if needed.
+//
+// This function is safe for concurrent access.
+func (b *BlockChain) StoreBlock(block *utreexoblock.Block,
+	blockStoredChan chan<- struct{}) error {
+
+	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+
+	height, err := b.HeaderHeightByHash(*block.Hash())
+	if err != nil {
+		return err
+	}
+
+	block.SetHeight(height)
+
+	// If we are covered by checkpoints, just store the block and notify
+	// that the block was stored.
+	err = b.db.Update(func(tx database.Tx) error {
+		err := dbStoreBlock(tx, block.Block)
+		if err != nil {
+			return err
+		}
+		return tx.StoreSpendJournal(block.Hash(), []byte{})
+	})
+	if err != nil {
+		return err
+	}
+
+	prevHash := (*chainhash.Hash)(
+		block.MsgBlock().Header.PrevBlock[:],
+	)
+	prevNode := b.index.LookupNode(prevHash)
+	node := b.index.LookupNode(block.Hash())
+	if node == nil {
+		node = newBlockNode(&block.MsgBlock().Header, prevNode)
+		b.index.AddNode(node)
+	}
+
+	if node.status&statusNone != statusNone {
+		return fmt.Errorf("unexpected block node status")
+	}
+	b.index.SetStatusFlags(node, statusDataStored)
+
+	err = b.index.flushToDB()
+	if err != nil {
+		return err
+	}
+
+	// Notify that the block was stored.
+	select {
+	case blockStoredChan <- struct{}{}:
+	default:
+	}
+
+	return nil
+}
+
 // ProcessBlock is the main workhorse for handling insertion of new blocks into
 // the block chain.  It includes functionality such as rejecting duplicate
 // blocks, ensuring blocks follow all rules, orphan handling, and insertion into
@@ -191,6 +338,22 @@ func (b *BlockChain) ProcessBlock(block *utreexoblock.Block, flags BehaviorFlags
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 
+	return b.processBlock(block, flags)
+}
+
+// processBlock is the main workhorse for handling insertion of new blocks into
+// the block chain.  It includes functionality such as rejecting duplicate
+// blocks, ensuring blocks follow all rules, orphan handling, and insertion into
+// the block chain along with best chain selection and reorganization.
+//
+// When no errors occurred during processing, the first return value indicates
+// whether or not the block is on the main chain and the second indicates
+// whether or not the block is an orphan.
+//
+// This function must be called with the chainLock held for writes.
+func (b *BlockChain) processBlock(block *utreexoblock.Block,
+	flags BehaviorFlags) (bool, bool, error) {
+
 	fastAdd := flags&BFFastAdd == BFFastAdd
 
 	blockHash := block.Hash()
@@ -203,7 +366,7 @@ func (b *BlockChain) ProcessBlock(block *utreexoblock.Block, flags BehaviorFlags
 	}
 	if exists {
 		node := b.index.LookupNode(blockHash)
-		if node.status != statusNone {
+		if node.status != statusNone && node.status != statusDataStored {
 			str := fmt.Sprintf("already have block %v", blockHash)
 			return false, false, ruleError(ErrDuplicateBlock, str)
 		}
